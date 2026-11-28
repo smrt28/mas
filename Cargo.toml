@@ -34,6 +34,10 @@ path = "src/bin/ai_client.rs"
 required-features = ["ai-client"]
 
 [[bin]]
+name = "mas-bot-client"
+path = "src/bin/bot_client.rs"
+
+[[bin]]
 name = "mas-client"
 path = "src/bin/client.rs"
 required-features = ["client"]

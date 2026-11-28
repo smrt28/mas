@@ -1,6 +1,7 @@
 //! Authoritative rules and wire protocol. Coordinates are always server coordinates.
 #[cfg(feature = "ai-client")]
 pub mod ai;
+pub mod bot;
 pub mod connection;
 pub mod hard_config;
 pub mod visibility;

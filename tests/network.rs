@@ -444,3 +444,178 @@ fn tcp_matchmaking_privacy_moves_timeouts_and_disconnects() {
     assert_eq!(v.board.iter().flatten().count(), 80);
     assert_eq!(v.ready, [true, true]);
 }
+
+#[test]
+fn tcp_bot_creates_waits_deploys_moves_rejects_duplicate_room_and_exits() {
+    let port = TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = std::env::temp_dir().join(format!("mas-bot-network-{}.toml", std::process::id()));
+    fs::write(
+        &config,
+        format!("bind = \"127.0.0.1:{port}\"\nplacement_seconds = 30\n"),
+    )
+    .unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_mas-server"))
+        .arg(&config)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut server = Server { child, config };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(server.child.try_wait().unwrap().is_none());
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    // Reuse the child guard so a failed assertion still shuts down the bot.
+    let child = Command::new(env!("CARGO_BIN_EXE_mas-bot-client"))
+        .args(["9", &format!("127.0.0.1:{port}"), "local bot"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut bot = Server {
+        child,
+        config: PathBuf::new(),
+    };
+    let mut browser = Player::new(port);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        browser.send(Action::ListGames);
+        if matches!(browser.reply(), Reply::Games { games } if games.contains(&"local bot".to_string()))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    // Creation must never silently join a room that already exists.
+    let duplicate = Command::new(env!("CARGO_BIN_EXE_mas-bot-client"))
+        .args(["5", &format!("127.0.0.1:{port}"), "local bot"])
+        .output()
+        .unwrap();
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("rejected game creation"));
+    assert!(bot.child.try_wait().unwrap().is_none());
+    let mut human = Player::new(port);
+    human.send(Action::JoinWaiting {
+        game: "local bot".into(),
+    });
+    human.until(|v| matches!(v.phase, Phase::Placement));
+    human.send(Action::AutoPlace);
+    human.send(Action::Ready);
+    let view = human.until(|v| matches!(v.phase, Phase::Playing));
+    assert_eq!(
+        view.board
+            .iter()
+            .flatten()
+            .filter(|p| p.owner != view.you)
+            .count(),
+        40
+    );
+    if view.turn == view.you {
+        let (from, to) = (0..CELLS)
+            .find_map(|from| view.legal_targets(from).first().map(|to| (from, *to)))
+            .unwrap();
+        human.send(Action::Move { from, to });
+    }
+    let target_ply = if view.turn == view.you { 2 } else { 1 };
+    human.until(|v| v.ply >= target_ply);
+    human.send(Action::Resign);
+    human.until(|v| matches!(v.phase, Phase::Finished { .. }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = bot.child.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Bot did not exit after the result"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn bot_recovers_when_an_opponent_move_beats_its_time_claim() {
+    use marsal_a_spion::bot::{BotConfig, run};
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let bot = thread::spawn(move || {
+        run(
+            BotConfig::parse(["9".into(), format!("127.0.0.1:{port}"), "claim race".into()])
+                .unwrap(),
+        )
+    });
+    let (mut stream, _) = listener.accept().unwrap();
+    let (mut outgoing, mut incoming) = net::server_handshake(&mut stream).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    assert_eq!(
+        incoming.receive::<Action>(&mut stream, 4096).unwrap(),
+        Action::CreateGame {
+            game: "claim race".into()
+        }
+    );
+    let cfg = Config::default();
+    let mut game = Game::new(0, &cfg);
+    game.phase = Phase::Playing;
+    game.turn = 1;
+    for (at, owner, rank) in [
+        (70, 0, Rank::Scout),
+        (109, 0, Rank::Flag),
+        (60, 1, Rank::Rifleman),
+        (0, 1, Rank::Flag),
+    ] {
+        game.board[at] = Some(Piece { owner, rank });
+    }
+    game.tick(200_000, &cfg);
+    outgoing
+        .send(
+            &mut stream,
+            &Reply::State {
+                view: game.view(0, "claim race", 200_000),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        incoming.receive::<Action>(&mut stream, 4096).unwrap(),
+        Action::ClaimVictory { turn_id: 0 }
+    );
+    // Model the other player's legal move arriving before the pending claim.
+    game.apply(1, Action::Move { from: 60, to: 61 }, 200_000, &cfg)
+        .unwrap();
+    outgoing
+        .send(
+            &mut stream,
+            &Reply::Error {
+                message: "Stale claim".into(),
+            },
+        )
+        .unwrap();
+    outgoing
+        .send(
+            &mut stream,
+            &Reply::State {
+                view: game.view(0, "claim race", 200_000),
+            },
+        )
+        .unwrap();
+    let action = incoming.receive::<Action>(&mut stream, 4096).unwrap();
+    assert!(matches!(action, Action::Move { .. }));
+    game.apply(0, action, 200_000, &cfg).unwrap();
+    game.finish(Some(0), "Test complete");
+    outgoing
+        .send(
+            &mut stream,
+            &Reply::State {
+                view: game.view(0, "claim race", 200_000),
+            },
+        )
+        .unwrap();
+    assert_eq!(bot.join().unwrap(), Ok(()));
+}

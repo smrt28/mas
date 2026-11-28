@@ -176,6 +176,37 @@ The authenticated binary frames described above carry JSON payloads: actions use
 
 Rooms disappear when their last connection leaves. A waiting room expires after its configured lifetime; its occupant sees the result and can leave. A disconnect interrupts an unfinished game without a winner. The remaining player sees a “Broken pike” dialog; OK returns to the main screen. Losing the server connection during a game shows the same dialog. Finished rooms stay available to their occupants until they leave. Unjoined connections time out after 30 seconds. Oversized/malformed frames, excessive command rates and stalled output consumers are disconnected. No game state is written to disk.
 
+### Local bot player
+
+`mas-bot-client` is a headless artificial player with nine difficulty levels. It runs locally without an API key, model service, graphics dependencies or configuration file:
+
+```sh
+cargo build --locked --release --no-default-features --bin mas-bot-client
+./target/release/mas-bot-client 7 127.0.0.1 "Bot battle"
+# An explicit port is also accepted:
+./target/release/mas-bot-client 9 example.org:4000 "Expert bot"
+```
+
+Arguments are **level (1–9), server address, game name**. Quote names containing spaces. The default port is 4000; IPv6 addresses are supported. The bot creates a new game and waits for a human to join it from the graphical client's waiting-game list. An existing name is rejected rather than joined. Build it with the same embedded multiplayer key as the server, as described above. `--help` prints usage.
+
+The bot deploys all forty pieces, locks its army, plays until the result, claims a server-confirmed opponent timeout, and exits when the game ends or the connection fails. It keeps the network receiver active, waits for command acknowledgements, and respects the GUI's combat animation pause. It prints phase changes, moves and the result to the terminal.
+
+Difficulty changes both tactics and randomness:
+
+| Level | Strategy added |
+|---|---|
+| 1 | Random deployment and random legal moves |
+| 2 | Expected capture value, exploration and movement toward enemy targets, with substantial noise |
+| 3 | Protected flag deployment, rank memory and immediate counterattack estimates |
+| 4 | Repetition and frequently visited square penalties |
+| 5 | Soft estimates that flags and mines are more likely in the enemy's rear rows |
+| 6–8 | Checks for attacks exposed against other pieces, especially the flag; decreasing randomness |
+| 9 | All heuristics enabled with no move-score noise; random setup variety remains |
+
+Rank estimates use public remaining inventories, remembered visible combat, movement and combat-outcome constraints. Long orthogonal moves identify scouts; moving pieces cannot be flags or mines. Remembered ranks follow observed enemy moves. The bot uses the same rank-visibility filter as the graphical client and does not inspect hidden server ranks. Pathfinding respects the lakes and deployment obstacles, directs miners toward minefields, and favors attacks the chosen piece can survive. This is a heuristic opponent with immediate reply analysis, not an exhaustive solver; higher levels enable stronger analysis but do not guarantee a win over a lower level in every hidden-army matchup.
+
+Bot strategy, legal full-game simulations at all levels, privacy, deployment and clock tests run with `cargo test --locked --no-default-features`. The actual server/client hosting, duplicate-name rejection, deployment, move and finish lifecycle is covered with `cargo test --locked --no-default-features --features network-tests --test network`.
+
 ### Headless LLM player (Linux)
 
 Build the headless client without Bevy or graphics dependencies:
